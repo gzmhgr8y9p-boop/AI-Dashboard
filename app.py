@@ -1,7 +1,7 @@
 """AI-assisted portfolio risk monitor (Streamlit prototype).
-
+ 
 Run:  streamlit run app.py
-
+ 
 What it does
 1. Pulls adjusted prices from Yahoo Finance (yfinance).
 2. Rebuilds the portfolio as actually held, using the Bloomberg PORT weight
@@ -14,7 +14,7 @@ What it does
    reconciliation of the model against Bloomberg's reported daily returns.
 """
 from datetime import date, timedelta
-
+ 
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -27,9 +27,9 @@ from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-
+ 
 st.set_page_config(page_title="Portfolio AI Risk Monitor", layout="wide")
-
+ 
 # --------------------------------------------------------------------------
 # CONFIG  (edit here if a ticker mapping is wrong)
 # --------------------------------------------------------------------------
@@ -46,7 +46,7 @@ ASSETS = {
     "GOLD ETC": ("SGLN.L", "GBp"),            # Bloomberg: ISHARES PHYSICAL GOLD ETC
 }
 BENCH = "S&P 500 ETF"
-
+ 
 # Bloomberg PORT "% End Wgt" snapshots (portfolio ASTDL), percent
 SNAPSHOTS = {
     "2026-10-05": {"ELI LILLY": 10.07, "DELL": 8.10, "MICROSOFT": 7.71,
@@ -62,7 +62,7 @@ SNAPSHOTS = {
                    "S&P 500 ETF": 46.70, "NASDAQ-100 (EQQQ)": 10.06},
 }
 LAST_SNAPSHOT = pd.Timestamp(max(SNAPSHOTS))
-
+ 
 # Bloomberg "Tot Rtn 1D" readings (percent) used to validate the reconstruction
 BBG_1D = {
     "2026-10-12": {"PORTFOLIO": -0.07, "ELI LILLY": 0.28, "DELL": -1.59, "MICROSOFT": 1.14,
@@ -74,8 +74,8 @@ BBG_1D = {
     "2026-11-02": {"PORTFOLIO": -1.25, "ELI LILLY": -0.46, "DELL": -7.43, "APPLE": -1.83,
                    "MICROSOFT": -2.83, "S&P 500 ETF": -0.50, "NASDAQ-100 (EQQQ)": 0.37},
 }
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # DATA
 # --------------------------------------------------------------------------
@@ -86,8 +86,8 @@ def load_prices(tickers: tuple, start: str) -> pd.DataFrame:
     if isinstance(close, pd.Series):
         close = close.to_frame(tickers[0])
     return close.sort_index()
-
-
+ 
+ 
 def build_prices_usd(close: pd.DataFrame) -> pd.DataFrame:
     """Align everything to the US trading calendar and convert pence-sterling lines to USD."""
     cal = close[ASSETS[BENCH][0]].dropna().index
@@ -99,8 +99,8 @@ def build_prices_usd(close: pd.DataFrame) -> pd.DataFrame:
             s = s / 100.0 * close["GBPUSD=X"]
         out[name] = s
     return out
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # PORTFOLIO RECONSTRUCTION
 # --------------------------------------------------------------------------
@@ -111,11 +111,11 @@ def build_realised(rets: pd.DataFrame, snapshots: dict):
     snaps = {pd.Timestamp(k): pd.Series(v, dtype=float) for k, v in snapshots.items()}
     dates = sorted(snaps)
     cols = list(rets.columns)
-
+ 
     def norm(s):
         s = s.reindex(cols).fillna(0.0)
         return s / s.sum()
-
+ 
     w = norm(snaps[dates[0]])
     out_ret, out_con, out_w = {}, {}, {}
     for t, rt in rets.loc[rets.index > dates[0]].iterrows():
@@ -128,16 +128,16 @@ def build_realised(rets: pd.DataFrame, snapshots: dict):
             w = norm(snaps[t])
         out_w[t] = w
     return pd.Series(out_ret), pd.DataFrame(out_con).T, pd.DataFrame(out_w).T
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # CLASSICAL RISK
 # --------------------------------------------------------------------------
 def max_drawdown(r: pd.Series) -> float:
     c = (1 + r).cumprod()
     return float((c / c.cummax() - 1).min())
-
-
+ 
+ 
 def risk_table(r: pd.Series, rf: float) -> dict:
     var95, var99 = np.percentile(r, 5), np.percentile(r, 1)
     vol = r.std() * np.sqrt(252)
@@ -150,8 +150,8 @@ def risk_table(r: pd.Series, rf: float) -> dict:
         "1-day VaR 99%": var99,
         "1-day CVaR 95%": r[r <= var95].mean(),
     }
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # ML 1: RISK-REGIME CLASSIFIER
 # --------------------------------------------------------------------------
@@ -172,8 +172,8 @@ def make_features(pr: pd.Series, vix: pd.Series, mkt: pd.Series) -> pd.DataFrame
     f["vix_chg_5"] = vix.pct_change(5)
     f["mkt_ret_5"] = mkt.rolling(5).sum()
     return f
-
-
+ 
+ 
 @st.cache_data(show_spinner="Training risk-regime models (walk-forward)...")
 def run_regime_model(pr: pd.Series, vix: pd.Series, mkt: pd.Series, H: int, n_splits: int = 5):
     X = make_features(pr, vix, mkt)
@@ -181,16 +181,16 @@ def run_regime_model(pr: pd.Series, vix: pd.Series, mkt: pd.Series, H: int, n_sp
     fwd = roll.shift(-H)                                # realised vol over t+1..t+H (the future)
     thr = roll.expanding(min_periods=126).quantile(0.75)  # past-only threshold: no look-ahead
     y = (fwd > thr).astype(float).where(fwd.notna() & thr.notna())
-
+ 
     latest_X = X.dropna().iloc[[-1]]
     data = X.join(y.rename("y")).dropna()
     Xd, yd = data.drop(columns="y"), data["y"]
-
+ 
     rf = RandomForestClassifier(n_estimators=300, max_depth=5, min_samples_leaf=20,
                                 class_weight="balanced_subsample", random_state=42, n_jobs=-1)
     lr = make_pipeline(StandardScaler(),
                        LogisticRegression(C=0.5, max_iter=1000, class_weight="balanced"))
-
+ 
     oos = pd.DataFrame(index=Xd.index, columns=["rf", "lr", "naive"], dtype=float)
     for tr, te in TimeSeriesSplit(n_splits=n_splits, gap=H).split(Xd):
         if yd.iloc[tr].nunique() < 2:
@@ -203,17 +203,17 @@ def run_regime_model(pr: pd.Series, vix: pd.Series, mkt: pd.Series, H: int, n_sp
         oos.loc[idx, "naive"] = Xd.iloc[te]["vol_5"].values      # persistence baseline
     oos = oos.dropna()
     yt = yd.loc[oos.index]
-
+ 
     def auc(s):
         return roc_auc_score(yt, s) if yt.nunique() == 2 else np.nan
-
+ 
     base = max(yt.mean(), 1 - yt.mean())
     metrics = pd.DataFrame({
         "ROC AUC": [auc(oos["rf"]), auc(oos["lr"]), auc(oos["naive"])],
         "Accuracy": [accuracy_score(yt, oos["rf"] > 0.5), accuracy_score(yt, oos["lr"] > 0.5), np.nan],
         "Brier score": [brier_score_loss(yt, oos["rf"]), brier_score_loss(yt, oos["lr"]), np.nan],
     }, index=["Random forest", "Logistic regression", "Persistence (5d vol)"])
-
+ 
     rf.fit(Xd, yd)                                      # final model on all labelled data
     importance = pd.Series(rf.feature_importances_, index=Xd.columns).sort_values()
     return {
@@ -222,8 +222,8 @@ def run_regime_model(pr: pd.Series, vix: pd.Series, mkt: pd.Series, H: int, n_sp
         "current_prob": float(rf.predict_proba(latest_X)[0, 1]),
         "as_of": latest_X.index[0], "importance": importance,
     }
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # ML 2: ANOMALY DETECTION
 # --------------------------------------------------------------------------
@@ -238,15 +238,15 @@ def run_anomaly(rets: pd.DataFrame, holdout: int, contamination: float):
     flag = pd.Series(iso.predict(Z) == -1, index=rets.index)
     z = pd.DataFrame(Z, index=rets.index, columns=rets.columns)
     return score, flag, z
-
-
+ 
+ 
 # --------------------------------------------------------------------------
 # APP
 # --------------------------------------------------------------------------
 st.title("Portfolio AI Risk Monitor")
 st.caption("Bloomberg PORT portfolio ASTDL, tracked 5 Oct to 2 Nov 2026. "
            "Educational prototype, not investment advice.")
-
+ 
 with st.sidebar:
     st.header("Settings")
     years = st.slider("Price history (years)", 2, 5, 3)
@@ -258,7 +258,7 @@ with st.sidebar:
     if st.button("Refresh data"):
         st.cache_data.clear()
         st.rerun()
-
+ 
 start = (date.today() - timedelta(days=365 * years)).isoformat()
 tickers = tuple([t for t, _ in ASSETS.values()] + ["^VIX", "GBPUSD=X"])
 try:
@@ -266,20 +266,20 @@ try:
 except Exception as exc:  # network or Yahoo failure
     st.error(f"Could not download prices: {exc}")
     st.stop()
-
+ 
 missing = [t for t in tickers if t not in close.columns or close[t].dropna().empty]
 if missing:
     st.error(f"No data returned for: {missing}. Check the ticker mapping in ASSETS.")
     st.stop()
-
+ 
 prices = build_prices_usd(close)
 rets = prices.pct_change().iloc[1:]
 vix = close["^VIX"].reindex(prices.index).ffill()
-
+ 
 real_ret, real_con, real_w = build_realised(rets, SNAPSHOTS)
 win = real_ret.index <= (real_ret.index[-1] if extend else LAST_SNAPSHOT)
 real_ret_w, real_con_w, real_w_w = real_ret[win], real_con[win], real_w[win]
-
+ 
 # Constant-weight back-cast of the CURRENT holdings: long history for ML
 cur_w = pd.Series(SNAPSHOTS[max(SNAPSHOTS)]) / 100.0
 cur_w = cur_w / cur_w.sum()
@@ -290,10 +290,10 @@ if len(proxy) < 300:
     st.error("Not enough history for the ML models. Increase the history length.")
     st.stop()
 mkt = rets[BENCH].reindex(proxy.index)
-
+ 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     ["Holdings", "Performance", "Risk", "ML: risk regime", "ML: anomalies"])
-
+ 
 # ---- Tab 1: holdings
 with tab1:
     snap_df = pd.DataFrame(SNAPSHOTS).T.fillna(0.0)
@@ -307,7 +307,7 @@ with tab1:
     fig = px.area(w_plot, labels={"value": "Weight (%)", "index": "Date", "variable": "Holding"})
     fig.update_layout(title="Daily close weights (drifted between snapshots)")
     st.plotly_chart(fig)
-
+ 
 # ---- Tab 2: performance
 with tab2:
     cum = (1 + real_ret_w).cumprod() - 1
@@ -321,13 +321,13 @@ with tab2:
     fig.add_scatter(x=bench_cum.index, y=bench_cum * 100, name=BENCH)
     fig.update_layout(title="Cumulative return since 5 Oct close (%)", yaxis_title="%")
     st.plotly_chart(fig)
-
+ 
     contrib = (real_con_w.sum() * 100).sort_values()
     contrib = contrib[contrib != 0]
     fig = px.bar(contrib, orientation="h", labels={"value": "Contribution (pp)", "index": ""})
     fig.update_layout(title="Return contribution by holding (arithmetic, pp)", showlegend=False)
     st.plotly_chart(fig)
-
+ 
     st.subheader("Reconciliation against Bloomberg 1D returns")
     rows = []
     for d, vals in BBG_1D.items():
@@ -342,17 +342,16 @@ with tab2:
     st.dataframe(rec.round(2))
     st.caption("Large differences usually mean a wrong ticker or currency in ASSETS, or intraday "
                "trading that the weekly snapshots cannot see.")
-
+ 
 # ---- Tab 3: risk
 with tab3:
     st.subheader("Current holdings, constant-weight back-cast")
     rt = pd.Series(risk_table(proxy, rf_rate))
     pct = [i for i in rt.index if i != "Sharpe ratio"]
-    show = rt.copy()
-    show[pct] = (show[pct] * 100).round(2).astype(str) + "%"
-    show["Sharpe ratio"] = round(rt["Sharpe ratio"], 2)
-    st.dataframe(show.rename("Value"))
-
+    show = pd.Series({k: (f"{v:.2f}" if k == "Sharpe ratio" else f"{v * 100:.2f}%")
+                      for k, v in rt.items()}, name="Value", dtype=object)
+    st.dataframe(show)
+ 
     cov = rets_cur.cov() * 252
     w = cur_w[cov.columns].values
     port_vol = float(np.sqrt(w @ cov.values @ w))
@@ -364,7 +363,7 @@ with tab3:
     fig = px.imshow(rets_cur.corr().round(2), text_auto=True, zmin=-1, zmax=1,
                     color_continuous_scale="RdBu_r", title="Correlation of daily returns")
     st.plotly_chart(fig)
-
+ 
 # ---- Tab 4: risk-regime model
 with tab4:
     res = run_regime_model(proxy, vix.reindex(proxy.index).ffill(), mkt, H)
@@ -390,7 +389,7 @@ with tab4:
     imp = res["importance"]
     st.plotly_chart(px.bar(imp, orientation="h", title="Random forest feature importance",
                            labels={"value": "Importance", "index": ""}))
-
+ 
 # ---- Tab 5: anomalies
 with tab5:
     score, flag, z = run_anomaly(rets_cur, holdout, contam)
@@ -405,7 +404,7 @@ with tab5:
                     marker=dict(size=10, color="red"))
     fig.update_layout(title="Anomaly score, hold-out window")
     st.plotly_chart(fig)
-
+ 
     rows = []
     for d in recent[fl].index:
         top = z.loc[d].abs().idxmax()
@@ -418,3 +417,4 @@ with tab5:
     else:
         st.write("No days flagged in the hold-out window at this anomaly rate.")
     st.caption("Check: Dell's -7.4% on 2 Nov 2026 (Bloomberg) should rank among the most abnormal days.")
+ 
