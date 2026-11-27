@@ -12,13 +12,18 @@ What it does
    b) Unsupervised anomaly detection (Isolation Forest) on holdings' returns.
 4. Shows classical risk metrics (VaR, CVaR, risk contributions) and a
    reconciliation of the model against Bloomberg's reported daily returns.
+5. Animated replays (Plotly frames with play/pause and a date slider) of portfolio
+   composition, cumulative return, out-of-sample risk probability and the anomaly
+   scan. Frames are precomputed; playback runs in the browser.
 """
+import math
 from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 import yfinance as yf
 from sklearn.ensemble import IsolationForest, RandomForestClassifier
@@ -242,6 +247,359 @@ def run_anomaly(rets: pd.DataFrame, holdout: int, contamination: float):
 
 
 # --------------------------------------------------------------------------
+# REPLAY (ANIMATION) HELPERS
+# All animations are Plotly frames. Frames are precomputed from data that the
+# app has already calculated, and playback runs in the browser: it triggers no
+# Streamlit rerun and no model recomputation. Frame counts are capped.
+# --------------------------------------------------------------------------
+SPEEDS = {"Slow": 900, "Normal": 500, "Fast": 250}     # milliseconds per frame
+MAX_FRAMES = 60
+PALETTE = px.colors.qualitative.Plotly
+BLUE, GREY, GREEN, RED = "#1f4e9c", "#9aa5b1", "#2e7d32", "#c62828"
+
+
+def _frame_idx(n: int, keep=()) -> list:
+    """Indices of the frames to render: evenly spaced, capped, always including first, last and `keep`."""
+    step = max(1, math.ceil(n / MAX_FRAMES))
+    idx = set(range(0, n, step)) | {n - 1} | {k for k in keep if 0 <= k < n}
+    return sorted(idx)
+
+
+def _add_replay_controls(fig, names: list, frame_ms: int) -> None:
+    """Play and Pause buttons plus a date slider. Every step redraws its frame in full."""
+    play = dict(label="Play", method="animate",
+                args=[None, dict(frame=dict(duration=frame_ms, redraw=True), transition=dict(duration=0),
+                                 fromcurrent=True, mode="immediate")])
+    pause = dict(label="Pause", method="animate",
+                 args=[[None], dict(frame=dict(duration=0, redraw=False), transition=dict(duration=0),
+                                    mode="immediate")])
+    steps = [dict(label=n, method="animate",
+                  args=[[n], dict(mode="immediate", frame=dict(duration=0, redraw=True),
+                                  transition=dict(duration=0))]) for n in names]
+    fig.update_layout(
+        updatemenus=[dict(type="buttons", direction="left", x=0.0, y=0, xanchor="left", yanchor="top",
+                          pad=dict(t=60, r=10), showactive=False, buttons=[play, pause])],
+        sliders=[dict(active=0, x=0.16, len=0.84, y=0, xanchor="left", yanchor="top",
+                      pad=dict(t=50, b=10), currentvalue=dict(prefix="Date: ", visible=True),
+                      transition=dict(duration=0), steps=steps)],
+        margin=dict(b=140))
+
+
+def render_replay(builder, *args) -> None:
+    """Render a replay. A failure here must never break the dashboard, so it degrades to a notice."""
+    try:
+        st.plotly_chart(builder(*args))
+    except Exception as exc:  # noqa: BLE001
+        st.warning("The animated replay could not be rendered. The static charts above present the same results.")
+        st.caption(f"Technical detail: {type(exc).__name__}: {exc}")
+
+
+def fig_composition_replay(snapshots: dict, w_daily: pd.DataFrame, switch_date, frame_ms: int):
+    """Portfolio composition at each close: the first Bloomberg snapshot, then drift-adjusted daily weights."""
+    first_d = pd.Timestamp(min(snapshots))
+    live = list(w_daily.columns[(w_daily > 0).any()])
+    hold = [n for n in ASSETS if n in set(snapshots[min(snapshots)]) | set(live)]
+    colour = {n: PALETTE[i % len(PALETTE)] for i, n in enumerate(hold)}
+    first = pd.Series(snapshots[min(snapshots)], dtype=float).reindex(hold).fillna(0.0)
+    first = first / first.sum() * 100
+    series = [(first_d, first)] + [(d, w_daily.loc[d].reindex(hold).fillna(0.0).astype(float))
+                                   for d in w_daily.index if d > first_d]
+    idx = _frame_idx(len(series))
+    xmax = max(float(v.max()) for _, v in series) * 1.2 + 1
+
+    def bar(v):
+        return go.Bar(x=v.values, y=hold, orientation="h", marker_color=[colour[n] for n in hold],
+                      texttemplate="%{x:.1f}%", textposition="outside", cliponaxis=False)
+
+    def title(d):
+        if switch_date is not None and d == switch_date:
+            phase = "reallocation effective"
+        elif switch_date is not None and d > switch_date:
+            phase = "post-reallocation"
+        else:
+            phase = "pre-reallocation"
+        return f"Portfolio composition at close, {d:%d %b %Y} ({phase})"
+
+    names = [f"{series[i][0]:%d %b %Y}" for i in idx]
+    frames = [go.Frame(data=[bar(series[i][1])], name=nm, layout=go.Layout(title_text=title(series[i][0])))
+              for i, nm in zip(idx, names)]
+    fig = go.Figure(data=[bar(series[idx[0]][1])], frames=frames)
+    fig.update_layout(title=title(series[idx[0]][0]), showlegend=False, height=470,
+                      xaxis=dict(range=[0, xmax], title="Weight (% of portfolio)"),
+                      yaxis=dict(autorange="reversed", title=""))
+    _add_replay_controls(fig, names, frame_ms)
+    return fig
+
+
+def fig_cumret_replay(cum: pd.Series, bench_cum: pd.Series, bench_name: str, switch_date, frame_ms: int):
+    """Cumulative return of the portfolio and the benchmark, drawn one trading day at a time."""
+    pc, bc = cum * 100, bench_cum.reindex(cum.index) * 100
+    idx = _frame_idx(len(pc))
+    lo, hi = float(min(pc.min(), bc.min(), 0.0)), float(max(pc.max(), bc.max(), 0.0))
+    pad = (hi - lo) * 0.12 or 0.5
+
+    def data(i):
+        return [go.Scatter(x=pc.index[:i + 1], y=pc.iloc[:i + 1], mode="lines+markers", name="Portfolio",
+                           line=dict(color=BLUE)),
+                go.Scatter(x=bc.index[:i + 1], y=bc.iloc[:i + 1], mode="lines+markers", name=bench_name,
+                           line=dict(color=GREY))]
+
+    def title(i):
+        p, b = float(pc.iloc[i]), float(bc.iloc[i])
+        return (f"Cumulative return to {pc.index[i]:%d %b %Y}: portfolio {p:+.2f}% | {bench_name} {b:+.2f}% "
+                f"| excess {p - b:+.2f} pp")
+
+    names = [f"{pc.index[i]:%d %b %Y}" for i in idx]
+    frames = [go.Frame(data=data(i), name=nm, layout=go.Layout(title_text=title(i))) for i, nm in zip(idx, names)]
+    fig = go.Figure(data=data(idx[0]), frames=frames)
+    fig.update_layout(title=title(idx[0]), height=470, yaxis=dict(range=[lo - pad, hi + pad], title="%"),
+                      xaxis=dict(range=[(pc.index[0] - pd.Timedelta(days=1)).isoformat(),
+                                        (pc.index[-1] + pd.Timedelta(days=1)).isoformat()]))
+    if switch_date is not None and pc.index[0] <= switch_date <= pc.index[-1]:
+        sd = switch_date.isoformat()
+        fig.add_shape(type="line", x0=sd, x1=sd, y0=0, y1=1, xref="x", yref="paper",
+                      line=dict(dash="dash", color="grey"))
+        fig.add_annotation(x=sd, y=1, yref="paper", text="Reallocation", showarrow=False, yanchor="bottom")
+    _add_replay_controls(fig, names, frame_ms)
+    return fig
+
+
+def fig_risk_replay(oos_p: pd.Series, oos_y: pd.Series, thr: float, base: float, H: int, frame_ms: int,
+                    n_days: int = 120):
+    """Out-of-sample model probability replayed through history, with a gauge that follows the same date."""
+    pp, yy = oos_p.iloc[-n_days:], oos_y.iloc[-n_days:]
+    idx = _frame_idx(len(pp))
+    lo_step, hi_step = min(base * 70, 100), min(base * 140, 100)
+
+    def realised(i):
+        hit = yy.iloc[:i + 1]
+        return hit[hit == 1].index
+
+    def data(i):
+        hit = realised(i)
+        return [go.Bar(x=hit, y=[1] * len(hit), name="Realised high-volatility window",
+                       marker_color="rgba(200,60,60,0.25)", width=86400000),
+                go.Scatter(x=pp.index[:i + 1], y=pp.iloc[:i + 1], mode="lines", name="Model probability",
+                           line=dict(color=BLUE)),
+                go.Indicator(value=float(pp.iloc[i]) * 100)]
+
+    def title(i):
+        p = float(pp.iloc[i])
+        return (f"{pp.index[i]:%d %b %Y}: model probability {p * 100:.0f}% | alert "
+                f"{'raised' if p > thr else 'not raised'} | following {H}-day window "
+                f"{'high volatility' if yy.iloc[i] == 1 else 'normal'}")
+
+    names = [f"{pp.index[i]:%d %b %Y}" for i in idx]
+    frames = [go.Frame(data=data(i), traces=[0, 1, 2], name=nm, layout=go.Layout(title_text=title(i)))
+              for i, nm in zip(idx, names)]
+    fig = make_subplots(rows=1, cols=2, column_widths=[0.68, 0.32], horizontal_spacing=0.1,
+                        specs=[[{"type": "xy"}, {"type": "indicator"}]])
+    d0 = data(idx[0])
+    fig.add_trace(d0[0], row=1, col=1)
+    fig.add_trace(d0[1], row=1, col=1)
+    fig.add_trace(go.Indicator(
+        mode="gauge+number", value=float(pp.iloc[idx[0]]) * 100, number={"suffix": "%"},
+        title={"text": f"P(high-volatility regime), next {H} days"},
+        gauge={"axis": {"range": [0, 100]}, "bar": {"color": BLUE},
+               "steps": [{"range": [0, lo_step], "color": "#d9efdc"},
+                         {"range": [lo_step, hi_step], "color": "#fff1c9"},
+                         {"range": [hi_step, 100], "color": "#f9d6d3"}],
+               "threshold": {"line": {"color": "black", "width": 3}, "thickness": 0.8, "value": base * 100}}),
+        row=1, col=2)
+    fig.add_trace(go.Scatter(x=[pp.index[0], pp.index[-1]], y=[thr, thr], mode="lines", name="Alert threshold",
+                             line=dict(color="black", dash="dash")), row=1, col=1)   # static: not in frames
+    fig.frames = frames
+    fig.update_xaxes(range=[pp.index[0].isoformat(), pp.index[-1].isoformat()], row=1, col=1)
+    fig.update_yaxes(range=[0, 1.05], tickformat=".0%", row=1, col=1)
+    fig.update_layout(title=title(idx[0]), height=480, bargap=0)
+    _add_replay_controls(fig, names, frame_ms)
+    return fig
+
+
+def fig_anomaly_scan(weird: pd.Series, flag: pd.Series, zwin: pd.DataFrame, rets_win: pd.DataFrame,
+                     check_day, frame_ms: int):
+    """Anomaly score revealed day by day, with the per-holding z-score for the day on screen."""
+    n = len(weird)
+    keep = [weird.index.get_loc(check_day)] if check_day in weird.index else []
+    idx = _frame_idx(n, keep)
+    hold = list(zwin.columns)
+    zmax = max(3.0, float(np.nanmax(np.abs(zwin.values)))) * 1.1
+    lo, hi = float(min(weird.min(), 0.0)), float(max(weird.max(), 0.0))
+    pad = (hi - lo) * 0.12 or 0.1
+
+    def data(i):
+        zz = zwin.iloc[i]
+        seen = weird.iloc[:i + 1]
+        fl = seen[flag.iloc[:i + 1]]
+        return [go.Scatter(x=seen.index, y=seen, mode="lines", name="Anomaly score", line=dict(color=BLUE)),
+                go.Scatter(x=fl.index, y=fl, mode="markers", name="Flagged", marker=dict(size=10, color="red")),
+                go.Bar(x=zz.values, y=hold, orientation="h", name="Z-score", showlegend=False,
+                       marker_color=[RED if abs(v) >= 2 else GREY for v in zz.values])]
+
+    def title(i):
+        d, zz = weird.index[i], zwin.iloc[i]
+        top = zz.abs().idxmax()
+        mv = float(rets_win.loc[d, top]) * 100
+        return (f"{d:%d %b %Y}: anomaly score {float(weird.iloc[i]):+.2f} | "
+                f"{'flagged' if bool(flag.iloc[i]) else 'not flagged'} | largest mover {top} "
+                f"({mv:+.2f}%, z = {float(zz[top]):+.1f})")
+
+    names = [f"{weird.index[i]:%d %b %Y}" for i in idx]
+    frames = [go.Frame(data=data(i), traces=[0, 1, 2], name=nm, layout=go.Layout(title_text=title(i)))
+              for i, nm in zip(idx, names)]
+    fig = make_subplots(rows=1, cols=2, column_widths=[0.6, 0.4], horizontal_spacing=0.12,
+                        specs=[[{"type": "xy"}, {"type": "xy"}]],
+                        subplot_titles=("Anomaly score", "Z-score by holding (red: |z| >= 2)"))
+    d0 = data(idx[0])
+    for tr in d0[:2]:
+        fig.add_trace(tr, row=1, col=1)
+    fig.add_trace(d0[2], row=1, col=2)
+    fig.add_trace(go.Scatter(x=[weird.index[0], weird.index[-1]], y=[0, 0], mode="lines", name="Flag threshold",
+                             line=dict(color="black", dash="dash")), row=1, col=1)   # static: not in frames
+    fig.frames = frames
+    fig.update_xaxes(range=[weird.index[0].isoformat(), weird.index[-1].isoformat()], row=1, col=1)
+    fig.update_yaxes(range=[lo - pad, hi + pad], title_text="Anomaly score", row=1, col=1)
+    fig.update_xaxes(range=[-zmax, zmax], title_text="Standard deviations", row=1, col=2)
+    fig.update_yaxes(autorange="reversed", row=1, col=2)
+    fig.add_vline(x=2, line_dash="dot", row=1, col=2)
+    fig.add_vline(x=-2, line_dash="dot", row=1, col=2)
+    fig.update_layout(title=title(idx[0]), height=480)
+    _add_replay_controls(fig, names, frame_ms)
+    return fig
+
+
+# --------------------------------------------------------------------------
+# KPI CARDS (CSS animation; disabled when the viewer prefers reduced motion)
+# --------------------------------------------------------------------------
+KPI_CSS = (
+    "<style>"
+    "@keyframes kpiIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}"
+    ".kpi-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:4px 0 14px}"
+    ".kpi{border:1px solid rgba(128,128,128,.35);border-left:4px solid var(--c,#1f4e9c);border-radius:6px;"
+    "padding:10px 14px;animation:kpiIn .6s ease-out both}"
+    ".kpi:nth-child(2){animation-delay:.08s}.kpi:nth-child(3){animation-delay:.16s}"
+    ".kpi:nth-child(4){animation-delay:.24s}.kpi:nth-child(5){animation-delay:.32s}"
+    ".kpi:nth-child(6){animation-delay:.40s}"
+    ".kpi .l{font-size:.74rem;opacity:.75;text-transform:uppercase;letter-spacing:.04em}"
+    ".kpi .v{font-size:1.55rem;font-weight:600;line-height:1.3}"
+    ".kpi .s{font-size:.78rem;opacity:.75}"
+    "@media (prefers-reduced-motion: reduce){.kpi{animation:none}}"
+    "</style>")
+
+
+def kpi_html(items: list) -> str:
+    """items: (label, value, sub-label, accent colour). All values are formatted numbers or fixed text."""
+    cards = "".join(f'<div class="kpi" style="--c:{c}"><div class="l">{l}</div><div class="v">{v}</div>'
+                    f'<div class="s">{s}</div></div>' for l, v, s, c in items)
+    return KPI_CSS + f'<div class="kpi-row">{cards}</div>'
+
+
+def regime_level(p_now: float, base: float):
+    """Classify the current probability relative to the base rate (unchanged thresholds: 0.7x and 1.4x)."""
+    ratio = p_now / base if base > 0 else float("nan")
+    if ratio < 0.7:
+        return "Below-normal risk", ("Model inputs indicate subdued conditions. Similar setups preceded "
+                                     "high-volatility windows less often than the base rate.")
+    if ratio < 1.4:
+        return "Normal risk", "Model inputs are close to their historical norm. No clear signal either way."
+    return "Elevated risk", ("Model inputs indicate stressed conditions. Similar setups preceded "
+                             "high-volatility windows more often than the base rate.")
+
+
+# --------------------------------------------------------------------------
+# FRAGMENTS: widget-driven panels rerun on their own, not the whole dashboard
+# --------------------------------------------------------------------------
+@st.fragment
+def alert_backtest(oos_p, oos_y, base, H, animate_on, frame_ms):
+    st.subheader("3. Alert back-test")
+    thr = st.slider("Alert threshold (model probability)", 10, 90, 50, 5, format="%d%%") / 100
+    alerts = oos_p > thr
+    turb = oos_y == 1
+    n_alert = int(alerts.sum())
+    precision = float(oos_y[alerts].mean()) if n_alert else float("nan")
+    recall = float(alerts[turb].mean()) if turb.any() else float("nan")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Alerts raised", f"{n_alert} of {len(oos_p)} days")
+    c2.metric("Precision", "n/a" if n_alert == 0 else f"{precision * 100:.0f}%",
+              help=f"Share of alerts followed by a high-volatility window. Base rate: {base * 100:.0f}%.")
+    c3.metric("Recall", "n/a" if np.isnan(recall) else f"{recall * 100:.0f}%",
+              help="Share of all high-volatility windows that triggered an alert.")
+    st.caption("**Precision:** of the alerts raised, the share followed by a high-volatility window "
+               "(compare with the base rate). **Recall:** of all high-volatility windows, the share that "
+               "triggered an alert. A higher threshold gives fewer, more reliable alerts but lower recall. "
+               "A lower threshold does the reverse.")
+    show_n = min(250, len(oos_p))
+    pp, yy = oos_p.iloc[-show_n:], oos_y.iloc[-show_n:]
+    bumpy = yy[yy == 1].index
+    fig = go.Figure()
+    fig.add_bar(x=bumpy, y=[1] * len(bumpy), name="Realised high-volatility window",
+                marker_color="rgba(200,60,60,0.25)", width=86400000)
+    fig.add_scatter(x=pp.index, y=pp, name="Model probability", line=dict(color=BLUE))
+    fig.add_hline(y=thr, line_dash="dash", annotation_text="alert threshold")
+    fig.update_layout(title=f"Last {show_n} out-of-sample days: model probability vs realised outcome",
+                      yaxis=dict(range=[0, 1.05], tickformat=".0%"), bargap=0)
+    st.plotly_chart(fig)
+    st.caption("Shaded bars mark days followed by a realised high-volatility window. "
+               "A skilful model has its probability line high where the shading is.")
+    if animate_on:
+        st.markdown("**Replay: out-of-sample risk probability through time**")
+        st.caption("Press Play to replay the last 120 out-of-sample days, or drag the slider to a date. The gauge "
+                   "shows the model probability on the selected date. The dashed line is the alert threshold "
+                   "set above. Playback runs in the browser and does not retrain any model.")
+        render_replay(fig_risk_replay, oos_p, oos_y, thr, base, H, frame_ms)
+
+
+@st.fragment
+def scenario_panel(res, p_now, H):
+    st.subheader("5. Scenario analysis")
+    cur_row = res["latest_X"].iloc[0]
+    rng = res["ranges"]
+
+    def lims(col, scale=1.0):
+        lo, hi = float(rng.loc[0.01, col]) * scale, float(rng.loc[0.99, col]) * scale
+        c = float(cur_row[col]) * scale
+        return min(lo, c), max(hi, c), c
+
+    lo, hi, c = lims("vix")
+    s_vix = st.slider("VIX level", float(np.floor(lo)), float(np.ceil(hi)), float(round(c, 1)), 0.1)
+    lo, hi, c = lims("drawdown_63", 100)
+    s_dd = st.slider("63-day portfolio drawdown (%)", float(np.floor(lo)), 0.0, float(min(round(c, 1), 0.0)), 0.5)
+    lo, hi, c = lims("mkt_ret_5", 100)
+    s_mk = st.slider("5-day S&P 500 return (%)", float(np.floor(lo)), float(np.ceil(hi)), float(round(c, 1)), 0.1)
+    row = res["latest_X"].copy()
+    row["vix"], row["drawdown_63"], row["mkt_ret_5"] = s_vix, s_dd / 100, s_mk / 100
+    p_what = float(res["model"].predict_proba(row)[0, 1])
+    st.metric(f"Scenario probability of a high-volatility regime (next {H} days)", f"{p_what * 100:.0f}%",
+              delta=f"{(p_what - p_now) * 100:+.0f} pp vs current")
+    st.caption("Only these three inputs are shocked. All other features are held at current values. "
+               "Combinations outside the training distribution may give unreliable estimates.")
+
+
+@st.fragment
+def anomaly_attribution(recent_w, recent_f, top_day, z, rets_cur, proxy):
+    st.subheader("2. Attribution by day")
+    days = list(recent_w.index)
+    pick = st.selectbox("Select date", days, index=days.index(top_day),
+                        format_func=lambda d: f"{d.date()}" + ("  (flagged)" if recent_f.loc[d] else ""))
+    zz = z.loc[pick].sort_values()
+    fig = go.Figure(go.Bar(x=zz.values, y=list(zz.index), orientation="h",
+                           marker_color=["#c0392b" if abs(v) >= 2 else "#9aa5b1" for v in zz.values]))
+    fig.update_layout(title=f"Z-score by holding on {pick.date()}",
+                      xaxis_title="Standard deviations from mean daily return (red: |z| >= 2)")
+    st.plotly_chart(fig)
+    st.caption("**Z-score:** how many standard deviations a holding's return is from its average. "
+               "A magnitude above 2 occurs on roughly 1 day in 20.")
+    top = z.loc[pick].abs().idxmax()
+    zv, mv = float(z.loc[pick, top]), float(rets_cur.loc[pick, top]) * 100
+    az = abs(zv)
+    rarity = ("within the normal range" if az < 2 else "unusual (roughly 1 day in 20)" if az < 3
+              else "rare (roughly 1 day in 300)" if az < 4 else "extreme")
+    st.write(f"On **{pick.date()}** the portfolio returned **{proxy.loc[pick] * 100:+.2f}%**. "
+             f"The largest contributor to the anomaly was **{top}** ({mv:+.2f}%), {az:.1f} standard "
+             f"deviations from its mean daily return: {rarity}.")
+
+
+# --------------------------------------------------------------------------
 # APP
 # --------------------------------------------------------------------------
 st.title("Portfolio AI Risk Monitor")
@@ -256,6 +614,11 @@ with st.sidebar:
     contam = st.slider("Anomaly rate (contamination)", 0.005, 0.05, 0.02, step=0.005)
     rf_rate = st.number_input("Risk-free rate (annual)", 0.0, 0.10, 0.04, 0.005)
     extend = st.checkbox("Extend realised path past 2 Nov (assumes no trades)", False)
+    st.subheader("Replays")
+    animate_on = st.checkbox("Enable animated replays", True,
+                             help="Replays are precomputed and play in the browser. Disable to reduce load.")
+    speed = st.select_slider("Replay speed", list(SPEEDS), value="Normal")
+    frame_ms = SPEEDS[speed]
     if st.button("Refresh data"):
         st.cache_data.clear()
         st.rerun()
@@ -301,6 +664,9 @@ if len(proxy) < 300:
     st.error("Not enough history for the ML models. Increase the history length.")
     st.stop()
 mkt = rets[BENCH].reindex(proxy.index)
+
+kpi_slot = st.empty()          # filled once every figure below has been computed
+max_gap = None                 # largest reconciliation gap, set in the Performance tab
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs(
     ["Holdings", "Performance", "Risk", "ML: risk regime", "ML: anomalies"])
@@ -350,6 +716,14 @@ with tab1:
         fig.add_vline(x=labels.index(label[sw_d]) - 0.5, line_dash="dash", annotation_text="Reallocation")
     st.plotly_chart(fig)
 
+    if animate_on:
+        st.subheader("Replay: composition across the reallocation")
+        st.caption("Press Play or drag the slider. Each frame shows portfolio weights at the close: the 5 Oct "
+                   "Bloomberg snapshot first, then drift-adjusted daily weights, reset to the reported "
+                   "Bloomberg weights on each snapshot date. The title marks the reallocation date.")
+        render_replay(fig_composition_replay, SNAPSHOTS, real_w_w * 100,
+                      pd.Timestamp(switch[1]) if switch else None, frame_ms)
+
     st.subheader("Allocation change between dates")
     ca, cb = st.columns(2)
     with ca:
@@ -395,6 +769,13 @@ with tab2:
     st.plotly_chart(fig)
     st.caption("Both lines start at 0% on the 5 Oct close. A portfolio line above the benchmark means it "
                "outperformed the S&P 500 over that period.")
+    if animate_on:
+        st.markdown("**Replay: cumulative return versus benchmark**")
+        st.caption("Press Play or drag the slider. The lines are drawn one trading day at a time from the "
+                   "same series as the chart above. The title reports the running portfolio return, "
+                   "benchmark return and excess return in percentage points.")
+        render_replay(fig_cumret_replay, cum, bench_cum, BENCH,
+                      pd.Timestamp(switch[1]) if switch else None, frame_ms)
 
     contrib = (real_con_w.sum() * 100).sort_values()
     contrib = contrib[contrib != 0]
@@ -429,6 +810,7 @@ with tab2:
         rec["Gap (bp)"] = (rec["Model %"] - rec["Bloomberg %"]) * 100
         rec["Verdict"] = rec["Gap (bp)"].abs().apply(
             lambda g: "Match" if g <= 15 else "Close" if g <= 50 else "Review")
+        max_gap = rec.loc[rec["Gap (bp)"].abs().idxmax()]
         c1, c2, c3 = st.columns(3)
         c1.metric("Observations", len(rec))
         c2.metric("Within tolerance (15 bp)", f"{(rec['Gap (bp)'].abs() <= 15).mean() * 100:.0f}%",
@@ -521,14 +903,7 @@ with tab4:
     # ---- 1. Current reading
     st.subheader("1. Current risk-regime probability")
     ratio = p_now / base if base > 0 else float("nan")
-    if ratio < 0.7:
-        level, blurb = "Below-normal risk", ("Model inputs indicate subdued conditions. Similar setups preceded "
-                                             "high-volatility windows less often than the base rate.")
-    elif ratio < 1.4:
-        level, blurb = "Normal risk", "Model inputs are close to their historical norm. No clear signal either way."
-    else:
-        level, blurb = "Elevated risk", ("Model inputs indicate stressed conditions. Similar setups preceded "
-                                         "high-volatility windows more often than the base rate.")
+    level, blurb = regime_level(p_now, base)
     lo_step, hi_step = min(base * 70, 100), min(base * 140, 100)
     g1, g2 = st.columns(2)
     with g1:
@@ -576,37 +951,8 @@ with tab4:
                    f"{res['majority_baseline']:.3f}. Brier score: lower is better. "
                    f"Walk-forward TimeSeriesSplit with a gap of {H} days.")
 
-    # ---- 3. Alert back-test
-    st.subheader("3. Alert back-test")
-    thr = st.slider("Alert threshold (model probability)", 10, 90, 50, 5, format="%d%%") / 100
-    alerts = oos_p > thr
-    turb = oos_y == 1
-    n_alert = int(alerts.sum())
-    precision = float(oos_y[alerts].mean()) if n_alert else float("nan")
-    recall = float(alerts[turb].mean()) if turb.any() else float("nan")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Alerts raised", f"{n_alert} of {len(oos_p)} days")
-    c2.metric("Precision", "n/a" if n_alert == 0 else f"{precision * 100:.0f}%",
-              help=f"Share of alerts followed by a high-volatility window. Base rate: {base * 100:.0f}%.")
-    c3.metric("Recall", "n/a" if np.isnan(recall) else f"{recall * 100:.0f}%",
-              help="Share of all high-volatility windows that triggered an alert.")
-    st.caption("**Precision:** of the alerts raised, the share followed by a high-volatility window "
-               "(compare with the base rate). **Recall:** of all high-volatility windows, the share that "
-               "triggered an alert. A higher threshold gives fewer, more reliable alerts but lower recall. "
-               "A lower threshold does the reverse.")
-    show_n = min(250, len(oos_p))
-    pp, yy = oos_p.iloc[-show_n:], oos_y.iloc[-show_n:]
-    bumpy = yy[yy == 1].index
-    fig = go.Figure()
-    fig.add_bar(x=bumpy, y=[1] * len(bumpy), name="Realised high-volatility window",
-                marker_color="rgba(200,60,60,0.25)", width=86400000)
-    fig.add_scatter(x=pp.index, y=pp, name="Model probability", line=dict(color="#1f4e9c"))
-    fig.add_hline(y=thr, line_dash="dash", annotation_text="alert threshold")
-    fig.update_layout(title=f"Last {show_n} out-of-sample days: model probability vs realised outcome",
-                      yaxis=dict(range=[0, 1.05], tickformat=".0%"), bargap=0)
-    st.plotly_chart(fig)
-    st.caption("Shaded bars mark days followed by a realised high-volatility window. "
-               "A skilful model has its probability line high where the shading is.")
+    # ---- 3. Alert back-test (fragment: threshold changes rerun this panel only)
+    alert_backtest(oos_p, oos_y, base, H, animate_on, frame_ms)
 
     # ---- 4. Feature attribution
     st.subheader("4. Feature attribution")
@@ -632,29 +978,8 @@ with tab4:
         st.plotly_chart(px.bar(imp, orientation="h", title="Random forest feature importance (impurity-based)",
                                labels={"value": "Importance", "index": ""}))
 
-    # ---- 5. Scenario analysis
-    st.subheader("5. Scenario analysis")
-    cur_row = res["latest_X"].iloc[0]
-    rng = res["ranges"]
-
-    def lims(col, scale=1.0):
-        lo, hi = float(rng.loc[0.01, col]) * scale, float(rng.loc[0.99, col]) * scale
-        c = float(cur_row[col]) * scale
-        return min(lo, c), max(hi, c), c
-
-    lo, hi, c = lims("vix")
-    s_vix = st.slider("VIX level", float(np.floor(lo)), float(np.ceil(hi)), float(round(c, 1)), 0.1)
-    lo, hi, c = lims("drawdown_63", 100)
-    s_dd = st.slider("63-day portfolio drawdown (%)", float(np.floor(lo)), 0.0, float(min(round(c, 1), 0.0)), 0.5)
-    lo, hi, c = lims("mkt_ret_5", 100)
-    s_mk = st.slider("5-day S&P 500 return (%)", float(np.floor(lo)), float(np.ceil(hi)), float(round(c, 1)), 0.1)
-    row = res["latest_X"].copy()
-    row["vix"], row["drawdown_63"], row["mkt_ret_5"] = s_vix, s_dd / 100, s_mk / 100
-    p_what = float(res["model"].predict_proba(row)[0, 1])
-    st.metric(f"Scenario probability of a high-volatility regime (next {H} days)", f"{p_what * 100:.0f}%",
-              delta=f"{(p_what - p_now) * 100:+.0f} pp vs current")
-    st.caption("Only these three inputs are shocked. All other features are held at current values. "
-               "Combinations outside the training distribution may give unreliable estimates.")
+    # ---- 5. Scenario analysis (fragment)
+    scenario_panel(res, p_now, H)
 
 # ---- Tab 5: anomalies
 with tab5:
@@ -690,26 +1015,7 @@ with tab5:
                "more unusual. Days above the dashed threshold are flagged, and the share flagged is set by "
                "the anomaly-rate control in the sidebar.")
 
-    st.subheader("2. Attribution by day")
-    days = list(recent_w.index)
-    pick = st.selectbox("Select date", days, index=days.index(top_day),
-                        format_func=lambda d: f"{d.date()}" + ("  (flagged)" if recent_f.loc[d] else ""))
-    zz = z.loc[pick].sort_values()
-    fig = go.Figure(go.Bar(x=zz.values, y=list(zz.index), orientation="h",
-                           marker_color=["#c0392b" if abs(v) >= 2 else "#9aa5b1" for v in zz.values]))
-    fig.update_layout(title=f"Z-score by holding on {pick.date()}",
-                      xaxis_title="Standard deviations from mean daily return (red: |z| >= 2)")
-    st.plotly_chart(fig)
-    st.caption("**Z-score:** how many standard deviations a holding's return is from its average. "
-               "A magnitude above 2 occurs on roughly 1 day in 20.")
-    top = z.loc[pick].abs().idxmax()
-    zv, mv = float(z.loc[pick, top]), float(rets_cur.loc[pick, top]) * 100
-    az = abs(zv)
-    rarity = ("within the normal range" if az < 2 else "unusual (roughly 1 day in 20)" if az < 3
-              else "rare (roughly 1 day in 300)" if az < 4 else "extreme")
-    st.write(f"On **{pick.date()}** the portfolio returned **{proxy.loc[pick] * 100:+.2f}%**. "
-             f"The largest contributor to the anomaly was **{top}** ({mv:+.2f}%), {az:.1f} standard "
-             f"deviations from its mean daily return: {rarity}.")
+    anomaly_attribution(recent_w, recent_f, top_day, z, rets_cur, proxy)
 
     st.subheader("3. Ten most anomalous days")
     rows = []
@@ -727,7 +1033,33 @@ with tab5:
         st.info(f"Validation: Dell fell 7.4% on 2 Nov 2026 (Bloomberg PORT). The model ranks that date "
                 f"#{rank} most anomalous of the last {holdout} days and "
                 f"{'flagged' if recent_f.loc[check_day] else 'did not flag'} it.")
+    if animate_on:
+        st.subheader("4. Replay: anomaly scan")
+        st.caption("Press Play or drag the slider. The scan reveals the out-of-sample window one day at a "
+                   "time. The left panel shows the anomaly score and flagged days. The right panel shows each "
+                   "holding's z-score for the day on screen. Frames are precomputed from the fitted model.")
+        render_replay(fig_anomaly_scan, recent_w, recent_f, z.loc[recent_w.index],
+                      rets_cur.loc[recent_w.index], check_day, frame_ms)
+
     with st.expander("Model settings"):
         st.write(f"Isolation Forest, 300 trees, contamination = {contam:.1%}, fitted on standardised daily "
                  f"returns of the current holdings before the last {holdout} days. Anomaly score = negative of "
                  "the decision function; positive values are flagged.")
+
+# ---- Summary strip (rendered in the slot above the tabs)
+gap_txt = ("n/a", "No Bloomberg reference dates in range", GREY) if max_gap is None else (
+    f"{abs(float(max_gap['Gap (bp)'])):.0f} bp",
+    f"{max_gap['item'].title()}, {max_gap['date']} ({max_gap['Verdict']})",
+    GREEN if max_gap["Verdict"] == "Match" else RED if max_gap["Verdict"] == "Review" else "#b26a00")
+lvl, _ = regime_level(p_now, base)
+kpi_slot.markdown(kpi_html([
+    ("Portfolio return", f"{cum.iloc[-1] * 100:+.2f}%", "Since 5 Oct close",
+     GREEN if cum.iloc[-1] >= 0 else RED),
+    (f"Excess vs {BENCH}", f"{(cum.iloc[-1] - bench_cum.iloc[-1]) * 100:+.2f} pp", "Portfolio minus benchmark",
+     GREEN if cum.iloc[-1] >= bench_cum.iloc[-1] else RED),
+    ("P(high-volatility regime)", f"{p_now * 100:.0f}%", f"{lvl}, next {H} days",
+     GREEN if lvl.startswith("Below") else RED if lvl.startswith("Elevated") else "#b26a00"),
+    ("1-day VaR 95%", f"{rt['1-day VaR 95%'] * 100:.2f}%", "Current holdings, back-cast", BLUE),
+    ("Anomaly days flagged", f"{n_flag} of {holdout}", "Out-of-sample window", BLUE),
+    ("Largest reconciliation gap",) + gap_txt,
+]), unsafe_allow_html=True)
