@@ -306,18 +306,76 @@ tab1, tab2, tab3, tab4, tab5 = st.tabs(
     ["Holdings", "Performance", "Risk", "ML: risk regime", "ML: anomalies"])
 
 # ---- Tab 1: holdings
+ASSET_TYPE = {"ELI LILLY": "Single stocks", "DELL": "Single stocks", "MICROSOFT": "Single stocks",
+              "APPLE": "Single stocks", "S&P 500 ETF": "Index funds", "FTSE ALL-WORLD": "Index funds",
+              "NASDAQ-100 (EQQQ)": "Index funds", "GOLD ETC": "Gold"}
 with tab1:
-    snap_df = pd.DataFrame(SNAPSHOTS).T.fillna(0.0)
-    snap_df.index = pd.to_datetime(snap_df.index).date
-    st.subheader("Bloomberg weight snapshots (%)")
-    st.dataframe(snap_df.round(2))
-    first, last = set(SNAPSHOTS[min(SNAPSHOTS)]), set(SNAPSHOTS[max(SNAPSHOTS)])
-    st.info(f"Mid-period switch (effective 19 Oct 2026). Sold: {', '.join(sorted(first - last))}. "
-            f"Bought: {', '.join(sorted(last - first))}.")
-    w_plot = (real_w_w * 100).loc[:, (real_w_w > 0).any()]
-    fig = px.area(w_plot, labels={"value": "Weight (%)", "index": "Date", "variable": "Holding"})
-    fig.update_layout(title="Daily close weights (drifted between snapshots)")
+    iso_dates = sorted(SNAPSHOTS)
+    label = {d: pd.Timestamp(d).strftime("%d %b") for d in iso_dates}
+    labels = [label[d] for d in iso_dates]
+
+    with st.expander("How to read this tab (plain English)", expanded=True):
+        st.markdown(
+            "Each bar is **what the portfolio held on one Monday**, taken from your Bloomberg PORT "
+            "screenshots. The bar always adds up to 100%, and each coloured block is one holding's share.\n\n"
+            "The group **changed holdings in the middle** of the four weeks. The dashed line marks the switch. "
+            "Use the toggle to group the blocks by holding or by type, and the table below to compare any "
+            "two dates.")
+
+    # find the switch: first snapshot whose set of holdings differs from the one before
+    switch = None
+    for prev_d, d in zip(iso_dates[:-1], iso_dates[1:]):
+        if set(SNAPSHOTS[prev_d]) != set(SNAPSHOTS[d]):
+            switch = (prev_d, d)
+            break
+    if switch:
+        prev_d, sw_d = switch
+        sold = sorted(set(SNAPSHOTS[prev_d]) - set(SNAPSHOTS[sw_d]))
+        bought = sorted(set(SNAPSHOTS[sw_d]) - set(SNAPSHOTS[prev_d]))
+        st.info("**The switch (effective " + pd.Timestamp(sw_d).strftime("%d %b %Y") + ")**  \n"
+                "Sold: " + ", ".join(f"{n} ({SNAPSHOTS[prev_d][n]:.1f}%)" for n in sold) + "  \n"
+                "Bought: " + ", ".join(f"{n} ({SNAPSHOTS[sw_d][n]:.1f}%)" for n in bought))
+
+    view = st.radio("Group the blocks by", ["Individual holding", "Asset type"], horizontal=True)
+    key = "Holding" if view == "Individual holding" else "Type"
+    rows = [{"Date": label[d], "Holding": n, "Type": ASSET_TYPE[n], "Weight %": w}
+            for d, wts in SNAPSHOTS.items() for n, w in wts.items()]
+    agg = pd.DataFrame(rows).groupby(["Date", key], sort=False)["Weight %"].sum().reset_index()
+    fig = px.bar(agg, x="Date", y="Weight %", color=key, text="Weight %",
+                 category_orders={"Date": labels})
+    fig.update_traces(texttemplate="%{text:.1f}", textposition="inside")
+    fig.update_layout(title="What the portfolio held each Monday (% of portfolio)", barmode="stack",
+                      yaxis=dict(range=[0, 100], title="Share of portfolio (%)"), xaxis_title="")
+    if switch:
+        fig.add_vline(x=labels.index(label[sw_d]) - 0.5, line_dash="dash", annotation_text="Switch")
     st.plotly_chart(fig)
+
+    st.subheader("Compare two dates")
+    ca, cb = st.columns(2)
+    with ca:
+        d_from = st.selectbox("From", iso_dates, index=0, format_func=lambda d: label[d])
+    with cb:
+        d_to = st.selectbox("To", iso_dates, index=len(iso_dates) - 1, format_func=lambda d: label[d])
+    names = sorted(set(SNAPSHOTS[d_from]) | set(SNAPSHOTS[d_to]))
+    cmp_rows = []
+    for n in names:
+        a, b = SNAPSHOTS[d_from].get(n, 0.0), SNAPSHOTS[d_to].get(n, 0.0)
+        ch = b - a
+        status = ("Bought" if a == 0 else "Sold" if b == 0 else
+                  "Up" if ch > 0.05 else "Down" if ch < -0.05 else "Unchanged")
+        cmp_rows.append({"Holding": n, f"{label[d_from]} (%)": a, f"{label[d_to]} (%)": b,
+                         "Change (pp)": round(ch, 2), "What happened": status})
+    st.dataframe(pd.DataFrame(cmp_rows).set_index("Holding"))
+    st.caption("Only the switch was a real trade. Small up and down moves are just prices changing, which "
+               "shifts each holding's share without anyone buying or selling.")
+
+    with st.expander("Expert view: daily weights drifted between snapshots"):
+        w_plot = (real_w_w * 100).loc[:, (real_w_w > 0).any()]
+        fig = px.area(w_plot, labels={"value": "Weight (%)", "index": "Date", "variable": "Holding"})
+        fig.update_layout(title="Daily close weights used in the performance calculation")
+        st.plotly_chart(fig)
+        st.write("The performance tab uses these daily weights: they start from each Bloomberg snapshot "
+                 "and drift with prices until the next one.")
 
 # ---- Tab 2: performance
 with tab2:
@@ -339,20 +397,63 @@ with tab2:
     fig.update_layout(title="Return contribution by holding (arithmetic, pp)", showlegend=False)
     st.plotly_chart(fig)
 
-    st.subheader("Reconciliation against Bloomberg 1D returns")
+    st.subheader("Does our model match Bloomberg?")
+    st.write("We recalculate every return ourselves from Yahoo Finance prices. Bloomberg's own 1-day "
+             "returns (from your PORT screenshots) are the answer key. If the two agree, our prices and "
+             "holdings are right and the rest of the dashboard can be trusted.")
+
     rows = []
     for d, vals in BBG_1D.items():
         d = pd.Timestamp(d)
-        if d not in real_ret.index:
+        if d not in real_ret.index or d not in rets.index:
             continue
         for item, bbg in vals.items():
             model = real_ret[d] * 100 if item == "PORTFOLIO" else rets.loc[d, item] * 100
-            rows.append({"date": d.date(), "item": item, "Bloomberg %": bbg, "Model %": model})
+            if pd.isna(model):
+                continue
+            rows.append({"date": d.date(), "item": item, "Bloomberg %": bbg, "Our model %": float(model)})
     rec = pd.DataFrame(rows)
-    rec["diff (bp)"] = (rec["Model %"] - rec["Bloomberg %"]) * 100
-    st.dataframe(rec.round(2))
-    st.caption("Large differences usually mean a wrong ticker or currency in ASSETS, or intraday "
-               "trading that the weekly snapshots cannot see.")
+
+    if rec.empty:
+        st.info("None of the Bloomberg reference dates fall inside the downloaded price data.")
+    else:
+        rec["Gap (bp)"] = (rec["Our model %"] - rec["Bloomberg %"]) * 100
+        rec["Verdict"] = rec["Gap (bp)"].abs().apply(
+            lambda g: "Match" if g <= 15 else "Close" if g <= 50 else "Check")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Returns compared", len(rec))
+        c2.metric("Matching within 0.15%", f"{(rec['Gap (bp)'].abs() <= 15).mean() * 100:.0f}%",
+                  help="Match = within 15 basis points (0.15%). 1 basis point = 0.01%.")
+        c3.metric("Typical gap", f"{rec['Gap (bp)'].abs().median():.0f} bp")
+
+        st.markdown("**Whole portfolio, day by day**")
+        pf = rec[rec["item"] == "PORTFOLIO"].drop(columns="item").set_index("date")
+        st.dataframe(pf.round(2))
+
+        st.markdown("**Holding by holding**")
+        pick_d = st.selectbox("Choose a date", sorted(rec["date"].unique()), format_func=lambda d: str(d))
+        sel = rec[(rec["date"] == pick_d) & (rec["item"] != "PORTFOLIO")]
+        melt = sel.melt(id_vars="item", value_vars=["Bloomberg %", "Our model %"],
+                        var_name="Source", value_name="1-day return (%)")
+        fig = px.bar(melt, x="1-day return (%)", y="item", color="Source", orientation="h",
+                     barmode="group")
+        fig.update_layout(title=f"1-day return on {pick_d}: Bloomberg vs our model", yaxis_title="")
+        st.plotly_chart(fig)
+        st.dataframe(sel[["item", "Bloomberg %", "Our model %", "Gap (bp)", "Verdict"]]
+                     .set_index("item").round(2))
+        st.caption("Gap = our model minus Bloomberg, in basis points (1 bp = 0.01%). "
+                   "Match: within 15 bp. Close: within 50 bp. Check: larger, so look at that line.")
+
+    with st.expander("Why might the numbers differ?"):
+        st.markdown(
+            "- **Different fund listing.** Bloomberg's name may map to a slightly different ticker than the "
+            "one we chose in `ASSETS`.\n"
+            "- **Market hours.** London-listed funds (EQQQ, gold, FTSE All-World) close hours before US stocks, "
+            "so a day's move can land on a different date.\n"
+            "- **Currency.** Bloomberg shows USD. Sterling-priced funds are converted using that day's FX rate.\n"
+            "- **Dividends.** Bloomberg's 'total return' includes dividends. Ours uses adjusted prices, which "
+            "should be close but not identical.\n"
+            "- **Trades inside the week.** We only see Monday weights, so any midweek trade is invisible.")
 
 # ---- Tab 3: risk
 with tab3:
